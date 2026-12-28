@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
@@ -16,6 +17,9 @@ def test_policy_inputs():
         "country": "russia-inside",
         "sources": [],
         "subnet_sources": ["https://example.org/cidr.txt"],
+        "minimum_primary": 900,
+        "minimum_subnets": {"https://example.org/cidr.txt": 9},
+        "warm_hosts": ["www.example.org"],
         "domains": [],
         "dns_exempt_ipv4": ["10.77.0.3"],
         "block_dns_853": False,
@@ -27,6 +31,10 @@ def test_policy_inputs():
         {"dns_exempt_ipv4": ["10.0.0.0/8"]},
         {"block_dns_853": "false"},
         {"subnet_sources": ["http://example.org/subnets"]},
+        {"warm_hosts": ["bad;host.example"]},
+        {"minimum_primary": 0},
+        {"minimum_subnets": {"https://example.org/cidr.txt": -1}},
+        {"minimum_subnets": {"https://typo.example.org/cidr.txt": 3}},
     ]:
         with pytest.raises((TypeError, ValueError)):
             validate(args | bad)
@@ -36,6 +44,49 @@ def render_policy(block=False):
     env = Environment(loader=FileSystemLoader("templates"), undefined=StrictUndefined)
     return env.get_template("awg-policy.nft.j2").render(
         dns_exempt_ipv4=["10.77.0.3"], block_dns_853=block
+    )
+
+
+@pytest.mark.skipif("AWG_TEST_IMAGE" not in os.environ, reason="requires Docker")
+def test_guard_survives_tunnel_loss_without_firewall():
+    script = """
+cat >/tmp/monitor <<'END'
+MONITOR
+END
+ip link add wan type dummy
+ip link set wan up
+ip route add default dev wan
+ip rule add priority 100 fwmark 1 table 99
+sh /tmp/monitor --ensure-guard
+ip link add awg0 type dummy
+ip link set awg0 up
+ip route replace table 99 default dev awg0
+sh /tmp/monitor --ensure-guard
+ip -4 route get 192.0.2.1 mark 1 | grep -q 'dev awg0'
+ip link del awg0
+if ip -4 route get 192.0.2.1 mark 1; then exit 1; fi
+ip -4 route show table 99 | grep -q '^prohibit default metric 100'
+ip -4 route get 192.0.2.1 | grep -q 'dev wan'
+"""
+    subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-i",
+            "--network",
+            "none",
+            "--cap-add",
+            "NET_ADMIN",
+            "--entrypoint",
+            "sh",
+            os.environ["AWG_TEST_IMAGE"],
+            "-eu",
+        ],
+        input=script.replace("MONITOR", Path("files/awg-watchdog.sh").read_text()),
+        text=True,
+        check=True,
+        timeout=30,
     )
 
 

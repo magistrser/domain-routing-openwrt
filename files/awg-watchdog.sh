@@ -6,6 +6,15 @@ pending=/tmp/openwrt-awg-apply
 threshold=3
 cooldown=600
 
+has_guard() {
+    ip -4 route show table 99 2>/dev/null | grep -Eq '^prohibit default metric 100[[:space:]]*$'
+}
+
+ensure_guard() {
+    # This route has no device, so removing awg0 cannot remove the fallback.
+    has_guard || ip -4 route add prohibit default table 99 metric 100 || has_guard
+}
+
 health() {
     fault=policy
     ip -4 rule show | grep -Eq '^100:.*fwmark 0x1 lookup (vpn|99)$' || return 1
@@ -17,6 +26,8 @@ health() {
     for target in vpn_domains vpn_extra4; do
         echo "$guard" | grep -q "@$target.*drop" || return 1
     done
+    fault=guard
+    has_guard || return 1
     fault=route
     ip -4 route show table vpn | grep -q '^default dev awg0' || return 1
     fault=connectivity
@@ -33,13 +44,21 @@ health() {
 }
 
 case "${1:-}" in
-    --check) health || { echo "Failed: $fault" >&2; exit 1; }; exit 0 ;;
+    --ensure-guard) ensure_guard; exit 0 ;;
+    --check)
+        health || { echo "Failed: $fault" >&2; exit 1; }
+        /etc/init.d/getdomains check || { echo "Failed: IPv4 prefixes" >&2; exit 1; }
+        exit 0 ;;
     "") ;;
     *) exit 2 ;;
 esac
 [ ! -e "$pending" ] || exit 0
 exec 9>"$state.lock"
 flock -n 9 || exit 0
+ensure_guard || { logger -t awg-watchdog "Cannot install route guard"; exit 1; }
+if ! /etc/init.d/getdomains repair; then
+    logger -t awg-watchdog "Cannot restore VPN prefixes from cache"
+fi
 failures=0
 next=0
 if [ -s "$state" ]; then read -r failures next < "$state"; fi
@@ -57,7 +76,7 @@ if health; then
     exit 0
 fi
 # Cycling a healthy tunnel cannot fix a missing firewall rule or WAN.
-if [ "$fault" = policy ] || ! ip -4 route show default | grep -qv 'dev awg0'; then
+if [ "$fault" = policy ] || [ "$fault" = guard ] || ! ip -4 route show default | grep -qv 'dev awg0'; then
     logger -t awg-watchdog "Check policy or WAN before recovery ($fault)"
     failures=0
     save

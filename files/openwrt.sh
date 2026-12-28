@@ -116,7 +116,9 @@ preflight() {
     test -f /etc/iproute2/rt_tables || fail "missing rt_tables"
     awk '!/^#/ && ($1 == 99 || $2 == "vpn") && ($1 != 99 || $2 != "vpn") {exit 1}' /etc/iproute2/rt_tables || fail "table collision"
     ip -4 rule show | awk '/^100:|fwmark 0x1 / && !/^100:.*fwmark 0x1 lookup (vpn|99)$/ {exit 1}' || fail "rule collision"
-    ip -4 route show table 99 2>/dev/null | awk 'NF && !/^default dev awg0 / {exit 1}' || fail "route collision"
+    ip -4 route show table 99 2>/dev/null | awk '
+        NF && !/^default dev awg0 / && !/^prohibit default metric 100[[:space:]]*$/ {exit 1}
+    ' || fail "route collision"
     printf '%s' "$service" | sh -n
     printf '%s' "$hotplug" | sh -n
     printf '%s' "$monitor" | sh -n
@@ -233,20 +235,29 @@ if ! grep -Eq '^99[[:space:]]+vpn$' "$tables"; then
         printf '\n99 vpn\n' >> "$tables"
     fi
 fi
-install_text hook /etc/hotplug.d/iface/30-vpnroute "$hotplug" 0644
 install_text updater /etc/init.d/getdomains "$service" 0755
 install_text policy /etc/nftables.d/30-awg-policy.nft "$policy" 0644
 install_text monitor /usr/sbin/awg-watchdog "$monitor" 0755
+install_text hook /etc/hotplug.d/iface/30-vpnroute "$hotplug" 0644
+if ! ip -4 route show table 99 2>/dev/null | grep -Eq '^prohibit default metric 100[[:space:]]*$'; then
+    note_change added_guard
+    if [ "$check" = 0 ]; then
+        step installing-route-guard
+        /usr/sbin/awg-watchdog --ensure-guard
+    fi
+fi
 cron=/etc/crontabs/root
 expected="$schedule /etc/init.d/getdomains start
+7,27,47 * * * * /etc/init.d/getdomains warm
 * * * * * /usr/sbin/awg-watchdog"
-jobs=$(grep -E '^[^#].*[[:space:]](/etc/init.d/getdomains start|/usr/sbin/awg-watchdog)$' "$cron" 2>/dev/null || :)
+jobs=$(grep -E '^[^#].*[[:space:]](/etc/init.d/getdomains (start|warm)|/usr/sbin/awg-watchdog)$' "$cron" 2>/dev/null || :)
 if [ "$jobs" != "$expected" ]; then
     note_change cron_changed
     if [ "$check" = 0 ]; then
         save_file cron "$cron"
         if [ -f "$cron" ]; then
             sed -i '/^[^#].*[[:space:]]\/etc\/init.d\/getdomains start$/d' "$cron"
+            sed -i '/^[^#].*[[:space:]]\/etc\/init.d\/getdomains warm$/d' "$cron"
             sed -i '/^[^#].*[[:space:]]\/usr\/sbin\/awg-watchdog$/d' "$cron"
         fi
         printf '%s\n' "$expected" >> "$cron"
@@ -264,6 +275,7 @@ fi
 step activating
 mkdir -p /etc/getdomains
 save_file prefixes /etc/getdomains/ipv4.lst
+save_file prefix_digest /etc/getdomains/ipv4.sha256
 if [ ! -f /etc/getdomains/ipv4.lst ]; then
     touch /etc/getdomains/ipv4.lst
 fi
@@ -315,5 +327,6 @@ done
 /etc/init.d/getdomains start
 if ! cmp -s "$work/domains.old" /tmp/dnsmasq.d/domains.lst; then note_change domains_changed; fi
 if ! cmp -s "$work/prefixes.old" /etc/getdomains/ipv4.lst; then note_change prefixes_changed; fi
+if ! cmp -s "$work/prefix_digest.old" /etc/getdomains/ipv4.sha256; then note_change prefixes_changed; fi
 trap - EXIT
 echo PENDING

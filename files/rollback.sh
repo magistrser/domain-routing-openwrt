@@ -22,6 +22,7 @@ while read -r label dest; do
 done < restore
 [ ! -f added_route ] || ip -4 route del default dev awg0 table 99
 [ ! -f network ] || ubus call network reload
+[ ! -f added_guard ] || ip -4 route del prohibit default table 99 metric 100
 if [ -f firewall ] || [ -f policy ] || [ -f prefixes_changed ]; then /etc/init.d/firewall reload; fi
 [ ! -f stubby ] || [ -f start_stubby ] || /etc/init.d/stubby restart
 [ ! -f cron_changed ] || /etc/init.d/cron restart

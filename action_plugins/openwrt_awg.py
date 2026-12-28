@@ -129,9 +129,21 @@ def validate(args):
         raise ValueError("This playbook requires AWG and Stubby")
     if args["country"] not in ("russia-inside", "russia-outside", "ukraine"):
         raise ValueError("country")
-    for option in ("sources", "subnet_sources", "domains", "dns_exempt_ipv4"):
+    for option in (
+        "sources",
+        "subnet_sources",
+        "domains",
+        "dns_exempt_ipv4",
+        "warm_hosts",
+    ):
         if not isinstance(args[option], list):
             raise TypeError(option)
+    floors = args["minimum_subnets"]
+    if not isinstance(floors, dict) or set(floors).difference(args["subnet_sources"]):
+        raise ValueError("subnet_min_entries")
+    for count in (args["minimum_primary"], *floors.values()):
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise ValueError("source minimum")
     if not isinstance(args["block_dns_853"], bool):
         raise TypeError("block_dns_853")
     for address in args["dns_exempt_ipv4"]:
@@ -143,7 +155,7 @@ def validate(args):
     for url in args["sources"] + args["subnet_sources"]:
         if not re.fullmatch(r"https://[a-zA-Z0-9.-]+/[a-zA-Z0-9/._~-]+", url):
             raise ValueError("URL must be a public HTTPS file")
-    for item in args["domains"]:
+    for item in args["domains"] + args["warm_hosts"]:
         if not HOST.fullmatch(item) or "." not in item or len(item) > 253:
             raise ValueError("domain")
     if not re.fullmatch(r"[0-9*/,-]+(?: [0-9*/,-]+){4}", args["schedule"]):
@@ -173,7 +185,8 @@ class ActionModule(ActionBase):
         token = uuid.uuid4().hex
         header = "set -eu\numask 077\ntransaction=" + token + "\n"
         count = len(args["sources"]) + len(args["subnet_sources"])
-        header += f"timeout={max(180, 120 + 20 * count)}\n"
+        timeout = 120 + 20 * count + 12 * len(args["warm_hosts"])
+        header += f"timeout={max(180, timeout)}\n"
         header += "check=" + ("1" if self._task.check_mode else "0") + "\n"
         for name in ("mode", "schedule", "service", "hotplug", "policy"):
             header += name + "=" + shlex.quote(args[name].rstrip()) + "\n"

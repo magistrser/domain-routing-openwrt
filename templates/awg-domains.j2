@@ -1,19 +1,27 @@
-# Run in a subshell so the lock, traps and environment stay local to this job.
-start() (
+EXTRA_COMMANDS="check repair warm"
+
+# Each entry point uses a subshell so the lock and traps stay local.
+init_job() {
     set -eu
     export LC_ALL=C
     umask 077
     exec 9>/tmp/getdomains.lock
-    flock -n 9 || { echo "getdomains already running" >&2; exit 1; }
+    if ! flock -n 9; then
+        [ "$1" != repair ] || exit 0
+        echo "getdomains already running" >&2
+        exit 1
+    fi
     cache=/etc/getdomains
     out=/tmp/dnsmasq.d/domains.lst
-    mkdir -p "$cache" /tmp/dnsmasq.d
     work=$(mktemp -d /tmp/getdomains.XXXXXX)
     trap 'rm -f "$work"/*; rmdir "$work"' EXIT
     trap 'exit 1' HUP INT TERM
+}
 
-    # Keep one validated cache per URL. Prefixes are never sent to dnsmasq.
-    normalize() {
+{% include 'awg-prefixes.j2' %}
+
+# Keep one validated cache per URL. Prefixes are never sent to dnsmasq.
+normalize() {
         awk -v mode="$1" '
         function valid_network(line, part, octet, i, address, size) {
             if (split(line, part, "/") != 2 || part[2] !~ /^[1-9][0-9]?$/ ||
@@ -38,6 +46,13 @@ start() (
         }
         {
             sub(/\r$/, "")
+            if (mode == "answers") {
+                if ($1 == "Address:" && valid_network($2 "/32")) {
+                    print $2
+                    count++
+                }
+                next
+            }
             if (mode == "primary") {
                 if (!sub(/^nftset=\//, "") || !sub(/\/4#inet#fw4#vpn_domains$/, "")) exit 1
             } else {
@@ -66,37 +81,89 @@ start() (
         }
         END {if (mode != "extra" && !count) exit 1}
         ' "$2"
+}
+
+warm_loaded() {
+    # Match exact labels or a parent domain, never an arbitrary suffix.
+    awk -F/ -v hosts={{ (dns_warm_hosts | default([]) | join(' ')) | quote }} '
+        $1 == "nftset=" { sub(/^\./, "", $2); selected[tolower($2)] = 1 }
+        END {
+            n = split(tolower(hosts), list, " ")
+            for (i=1; i<=n; i++) {
+                suffix = list[i]
+                do {
+                    if (suffix in selected) { print list[i]; break }
+                } while (sub(/^[^.]+\./, "", suffix))
+            }
+        }' "$out" > "$work/hosts" || return 1
+    failed=0
+    while read -r host; do
+        if ! nslookup -type=A "$host" 127.0.0.1 > "$work/lookup" ||
+            ! normalize answers "$work/lookup" > "$work/answers"; then
+            logger -t getdomains "DNS warm-up failed for $host"
+            failed=1
+            continue
+        fi
+        # A cached dnsmasq response may not populate a newly recreated set.
+        while read -r ip; do
+            nft get element inet fw4 vpn_domains "{ $ip }" >/dev/null 2>&1 ||
+                nft add element inet fw4 vpn_domains "{ $ip }" || failed=1
+        done < "$work/answers"
+    done < "$work/hosts"
+    [ "$failed" = 0 ]
+}
+
+warm() (
+    init_job warm
+    warm_loaded
+)
+
+start() (
+    init_job start
+    mkdir -p "$cache" /tmp/dnsmasq.d
+    enough_entries() {
+        # Count normalized unique records. Ignore duplicates in both old and new files.
+        awk -v floor_count="$2" ' !seen[$0]++ {n++} END {exit (n < floor_count)}' "$1"
     }
 
     fetch_list() {
         id=$(printf '%s' "$1 $2" | sha256sum | cut -d' ' -f1)
         test -n "$id" || exit 1
-        # A router-originated request does not match the LAN marking rules.
-        if [ "$1" = subnets ]; then set -- "$@" -4 --interface 'if!awg0'; fi
+        minimum=$3
         mode=$1
         url=$2
-        shift 2
+        shift 3
+        # Preserve intentional removals from the user's editable list.
+        if [ "$mode" != extra ] && [ -s "$cache/$id.lst" ]; then
+            previous=$(awk '!seen[$0]++ {n++} END {print n+0}' "$cache/$id.lst")
+            relative=$(((previous * 80 + 99) / 100))
+            if [ "$relative" -gt "$minimum" ]; then minimum=$relative; fi
+        fi
+        # A router-originated request does not match the LAN marking rules.
+        if [ "$mode" = subnets ]; then set -- -4 --interface 'if!awg0'; fi
         if curl -qfsS --proto '=https' --connect-timeout 5 --max-time 20 \
                 --max-filesize 2097152 "$@" "$url" > "$work/download" &&
                 test -s "$work/download" &&
-                normalize "$mode" "$work/download" > "$work/$id.lst"; then
+                normalize "$mode" "$work/download" > "$work/$id.lst" &&
+                enough_entries "$work/$id.lst" "$minimum"; then
             cat "$work/$id.lst" >> "$work/all"
         else
             rm -f "$work/$id.lst"
             echo "getdomains: source $id failed, using last valid copy" >&2
-            logger -t getdomains "source $id failed" || :
+            logger -t getdomains "$mode $id failed validation or download (minimum $minimum), using cache" || :
             test -f "$cache/$id.lst" || exit 1
+            enough_entries "$cache/$id.lst" "$minimum" || exit 1
             cat "$cache/$id.lst" >> "$work/all"
         fi
     }
 
 {% set sources = {'russia-inside': 'Russia/inside', 'russia-outside': 'Russia/outside', 'ukraine': 'Ukraine/inside'} %}
-    fetch_list primary https://raw.githubusercontent.com/itdoginfo/allow-domains/main/{{ sources[country] }}-dnsmasq-nfset.lst
+    fetch_list primary https://raw.githubusercontent.com/itdoginfo/allow-domains/main/{{ sources[country] }}-dnsmasq-nfset.lst {{ primary_min_domains | int }}
 {% for url in additional_domain_lists %}
-    fetch_list extra {{ url | quote }}
+    fetch_list extra {{ url | quote }} 0
 {% endfor %}
 {% for url in additional_subnet_lists %}
-    fetch_list subnets {{ url | quote }}
+    fetch_list subnets {{ url | quote }} {{ (subnet_min_entries | default({})).get(url, 9 if url == 'https://core.telegram.org/resources/cidr.txt' else 1) | int }}
 {% endfor %}
 {% for name in additional_domains %}
     printf '%s\n' {{ name | quote }} > "$work/local"
@@ -107,12 +174,7 @@ start() (
     awk '/^ipv4 / { print $2 }' "$work/unique" > "$work/ipv4"
     test -s "$work/next" || exit 1
     dnsmasq --test --conf-file="$work/next" || exit 1
-    if ! cmp -s "$work/ipv4" "$cache/ipv4.lst"; then
-        # Both commands belong to one atomic transaction on the dedicated set.
-        echo "flush set inet fw4 vpn_extra4" > "$work/update.nft"
-        awk '{ print "add element inet fw4 vpn_extra4 { " $0 " }" }' "$work/ipv4" >> "$work/update.nft"
-        nft -c -f "$work/update.nft" || exit 1
-    fi
+    plan_prefixes "$work/ipv4"
     if ! cmp -s "$work/next" "$out"; then
         if test -f "$out"; then cp -p "$out" "$work/previous"; fi
         mv "$work/next" "$out"
@@ -123,13 +185,10 @@ start() (
         fi
         echo "getdomains: updated"
     fi
-    if test -f "$work/update.nft"; then
-        cp "$work/ipv4" "$cache/ipv4.lst.new"
-        nft -f "$work/update.nft" || exit 1
-        mv "$cache/ipv4.lst.new" "$cache/ipv4.lst"
-        echo "getdomains: updated IPv4 prefixes"
-    fi
-    for part in "$work"/*.lst; do
+    apply_prefixes
+    mv "$work/ipv4" "$work/ipv4.lst"
+    sha256sum < "$work/ipv4.lst" > "$work/ipv4.sha256"
+    for part in "$work"/*.lst "$work/ipv4.sha256"; do
         test -f "$part" || continue
         dest="$cache/${part##*/}"
         if ! cmp -s "$part" "$dest"; then
@@ -137,4 +196,5 @@ start() (
             mv "$dest.new" "$dest"
         fi
     done
+    warm_loaded || logger -t getdomains "Incomplete DNS warm-up, retry scheduled"
 )

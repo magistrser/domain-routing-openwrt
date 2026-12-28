@@ -1,8 +1,11 @@
 #!/bin/sh
 
 {% if tunnel == "awg" %}
-if [ "$INTERFACE" = awg0 ] && [ "$ACTION" = ifup ]; then
-    ip -4 route replace table vpn default dev awg0
+if [ "$ACTION" = ifup ]; then
+    /usr/sbin/awg-watchdog --ensure-guard || logger -t awg-watchdog "Missing route guard"
+    if [ "$INTERFACE" = awg0 ]; then
+        ip -4 route replace table vpn default dev awg0
+    fi
 fi
 {% elif tunnel == "wg" %}
 ip route add table vpn default dev wg0

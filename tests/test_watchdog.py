@@ -9,17 +9,25 @@ def test_recovery_is_scoped_and_rate_limited(tmp_path):
     source = Path("files/awg-watchdog.sh").read_text()
     script = tmp_path / "monitor"
     script.write_text(
-        source.replace("/tmp/", f"{tmp_path}/").replace("/proc/uptime", "uptime")
+        source.replace("/tmp/", f"{tmp_path}/")
+        .replace("/proc/uptime", "uptime")
+        .replace("/etc/init.d/getdomains", "getdomains")
     )
     for name, body in {
         "logger": 'echo "$*" >> events',
         "flock": "exit 0",
         "ubus": 'echo "$*" >> actions',
+        "getdomains": """case "$1" in
+        check) test ! -f lost;;
+        repair) if test -f lost; then mv lost repaired; fi;;
+        *) exit 2;;
+        esac""",
         "ping": 'test -f connected && echo "$*" | grep -q -- "-I awg0"',
         "curl": "exit 1",
         "ip": """case "$*" in
         "-4 route show default") test -f offline || echo 'default dev wan';;
         "-4 rule show") echo '100: from all fwmark 0x1 lookup vpn';;
+        "-4 route show table 99") echo 'prohibit default metric 100 ';;
         "-4 route show table vpn") echo 'default dev awg0 scope link';;
         *) exit 1;;
         esac""",
@@ -55,6 +63,11 @@ def test_recovery_is_scoped_and_rate_limited(tmp_path):
     connected.touch()
     assert run(5120, "--check") == 0
     assert run(5120) == 0
+    (tmp_path / "lost").touch()
+    assert run(5140, "--check") != 0
+    assert (tmp_path / "lost").exists()
+    assert run(5150) == 0
+    assert (tmp_path / "repaired").exists()
     for fault in ("broken", "stale", "offline", "openwrt-awg-apply"):
         flag = tmp_path / fault
         flag.touch()
