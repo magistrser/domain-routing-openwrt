@@ -129,10 +129,18 @@ def validate(args):
         raise ValueError("This playbook requires AWG and Stubby")
     if args["country"] not in ("russia-inside", "russia-outside", "ukraine"):
         raise ValueError("country")
-    for option in ("sources", "domains"):
+    for option in ("sources", "subnet_sources", "domains", "dns_exempt_ipv4"):
         if not isinstance(args[option], list):
             raise TypeError(option)
-    for url in args["sources"]:
+    if not isinstance(args["block_dns_853"], bool):
+        raise TypeError("block_dns_853")
+    for address in args["dns_exempt_ipv4"]:
+        if (
+            not isinstance(address, str)
+            or str(ipaddress.IPv4Address(address)) != address
+        ):
+            raise ValueError("dns_exempt_ipv4")
+    for url in args["sources"] + args["subnet_sources"]:
         if not re.fullmatch(r"https://[a-zA-Z0-9.-]+/[a-zA-Z0-9/._~-]+", url):
             raise ValueError("URL must be a public HTTPS file")
     for item in args["domains"]:
@@ -158,16 +166,19 @@ class ActionModule(ActionBase):
         except (ValueError, KeyError, TypeError, OSError):
             return {
                 "failed": True,
-                "msg": "Invalid AWG profile, mode, domain source or schedule. Check the README.",
+                "msg": "Invalid AWG profile, mode, DNS policy, list source or schedule. Check the README.",
             }
 
         base = Path(__file__).resolve().parents[1] / "files"
         token = uuid.uuid4().hex
         header = "set -eu\numask 077\ntransaction=" + token + "\n"
-        header += f"timeout={max(180, 120 + 20 * len(args['sources']))}\n"
+        count = len(args["sources"]) + len(args["subnet_sources"])
+        header += f"timeout={max(180, 120 + 20 * count)}\n"
         header += "check=" + ("1" if self._task.check_mode else "0") + "\n"
-        for name in ("mode", "schedule", "service", "hotplug"):
+        for name in ("mode", "schedule", "service", "hotplug", "policy"):
             header += name + "=" + shlex.quote(args[name].rstrip()) + "\n"
+        monitor = (base / "awg-watchdog.sh").read_text().rstrip()
+        header += "monitor=" + shlex.quote(monitor) + "\n"
         script = (base / "openwrt.sh").read_text()
         script = script.replace("# PACKAGES", (base / "packages.sh").read_text())
         script = script.replace("# MANAGED_PROFILE", profile)

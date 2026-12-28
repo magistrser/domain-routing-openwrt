@@ -42,10 +42,10 @@ unset_option() {
 section() {
     step "section $3"
     cfg="$1"; type="$2"; name="$3"; id=""; i=0
-    while uci -q get "$cfg.@$type[$i]" >/dev/null; do
-        if [ "$(get "$cfg.@$type[$i].name")" = "$name" ]; then
+    while uci -q get "$cfg.@${type}[$i]" >/dev/null; do
+        if [ "$(get "$cfg.@${type}[$i].name")" = "$name" ]; then
             [ -z "$id" ] || fail "duplicate $name"
-            id="@$type[$i]"
+            id="@${type}[$i]"
         fi
         i=$((i+1))
     done
@@ -88,7 +88,7 @@ apply_profile() {
 preflight() {
     step prerequisites
     [ "$(id -u)" = 0 ] || fail "root access required"
-    for cmd in uci ubus fw4 nft ip awg flock sha256sum cmp mktemp crontab; do
+    for cmd in uci ubus fw4 nft ip awg flock sha256sum cmp mktemp crontab ping; do
         command -v "$cmd" >/dev/null || fail "missing $cmd"
     done
     test -f /lib/netifd/proto/amneziawg.sh || fail "missing AWG protocol"
@@ -105,6 +105,11 @@ preflight() {
     [ ! -e "$work" ] || fail "pending rollback"
     [ -n "$(get 'dhcp.@dnsmasq[0]')" ] && [ -z "$(get 'dhcp.@dnsmasq[1]')" ] || fail "expected one dnsmasq"
     [ -n "$(get network.lan)" ] && [ -n "$(get network.wan)" ] || fail "expected lan and wan"
+    [ -d /etc/nftables.d ] || fail "missing fw4 include directory"
+    case "$(get 'firewall.@defaults[0].flow_offloading')" in
+        ''|0|false|off|no) ;;
+        *) fail "disable flow offloading for selective routing" ;;
+    esac
     [ -z "$(get network.awg0)" ] || [ "$(get network.awg0.proto)" = amneziawg ] || fail "awg0 collision"
     [ -z "$(get 'network.@amneziawg_awg0[1]')" ] || fail "multiple peers"
     [ "$mode" != existing ] || use_existing
@@ -114,6 +119,7 @@ preflight() {
     ip -4 route show table 99 2>/dev/null | awk 'NF && !/^default dev awg0 / {exit 1}' || fail "route collision"
     printf '%s' "$service" | sh -n
     printf '%s' "$hotplug" | sh -n
+    printf '%s' "$monitor" | sh -n
 }
 
 mark_set() {
@@ -157,6 +163,15 @@ configure() {
     mark_set mark_extra4 vpn_extra4
 
     step DNS
+    [ "$(get stubby.global)" = stubby ] || fail "expected Stubby UCI"
+    case "$(get stubby.global.manual)" in
+        ''|0|false|off|no) ;;
+        *) fail "manual Stubby configuration" ;;
+    esac
+    put stubby.global.round_robin_upstreams 0
+    put stubby.droute_quad9 resolver
+    put stubby.droute_quad9.address 9.9.9.10
+    put stubby.droute_quad9.tls_auth_name dns10.quad9.net
     dns='dhcp.@dnsmasq[0]'
     put "$dns.confdir" /tmp/dnsmasq.d
     put "$dns.noresolv" 1
@@ -220,15 +235,19 @@ if ! grep -Eq '^99[[:space:]]+vpn$' "$tables"; then
 fi
 install_text hook /etc/hotplug.d/iface/30-vpnroute "$hotplug" 0644
 install_text updater /etc/init.d/getdomains "$service" 0755
+install_text policy /etc/nftables.d/30-awg-policy.nft "$policy" 0644
+install_text monitor /usr/sbin/awg-watchdog "$monitor" 0755
 cron=/etc/crontabs/root
-expected="$schedule /etc/init.d/getdomains start"
-jobs=$(grep -E '^[^#].*[[:space:]]/etc/init.d/getdomains start$' "$cron" 2>/dev/null || :)
+expected="$schedule /etc/init.d/getdomains start
+* * * * * /usr/sbin/awg-watchdog"
+jobs=$(grep -E '^[^#].*[[:space:]](/etc/init.d/getdomains start|/usr/sbin/awg-watchdog)$' "$cron" 2>/dev/null || :)
 if [ "$jobs" != "$expected" ]; then
     note_change cron_changed
     if [ "$check" = 0 ]; then
         save_file cron "$cron"
         if [ -f "$cron" ]; then
             sed -i '/^[^#].*[[:space:]]\/etc\/init.d\/getdomains start$/d' "$cron"
+            sed -i '/^[^#].*[[:space:]]\/usr\/sbin\/awg-watchdog$/d' "$cron"
         fi
         printf '%s\n' "$expected" >> "$cron"
     fi
@@ -258,7 +277,8 @@ if [ -f "$work/network" ]; then
         n=$((n+1))
     done
 fi
-if [ -f "$work/firewall" ]; then
+if [ -f "$work/firewall" ] || [ -f "$work/policy" ]; then
+    step checking-firewall
     fw4 check
     /etc/init.d/firewall reload
 fi
@@ -267,6 +287,10 @@ if ! ip -4 route show table vpn 2>/dev/null | grep -q '^default dev awg0'; then
     ip -4 route replace table vpn default dev awg0
 fi
 if [ -f "$work/cron_changed" ]; then /etc/init.d/cron restart; fi
+if [ -f "$work/stubby" ] && /etc/init.d/stubby running; then
+    step configuring-stubby
+    /etc/init.d/stubby restart
+fi
 for daemon in cron stubby; do
     if ! "/etc/init.d/$daemon" enabled; then
         note_change "enable_$daemon"
@@ -282,6 +306,12 @@ step updating-domains
 save_file domains /tmp/dnsmasq.d/domains.lst
 touch "$work/domains_saved"
 if [ -f "$work/dhcp" ]; then /etc/init.d/dnsmasq restart; fi
+attempt=0
+until nslookup -type=A github.com 127.0.0.1 | grep -Eq '^Address: [0-9]+(\.[0-9]+){3}$'; do
+    [ "$attempt" -lt 3 ] || fail "DNS starting"
+    attempt=$((attempt+1))
+    sleep 1
+done
 /etc/init.d/getdomains start
 if ! cmp -s "$work/domains.old" /tmp/dnsmasq.d/domains.lst; then note_change domains_changed; fi
 if ! cmp -s "$work/prefixes.old" /etc/getdomains/ipv4.lst; then note_change prefixes_changed; fi

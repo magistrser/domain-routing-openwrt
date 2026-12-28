@@ -25,11 +25,12 @@ check=0
 sandbox=$(mktemp -d /tmp/uci-test.XXXXXX)
 cd "$sandbox"
 mkdir config changes state
-trap 'rm -f config/network config/firewall config/dhcp changes/network changes/firewall changes/dhcp state/*; rmdir config changes state; cd /; rmdir "$sandbox"' EXIT
+trap 'rm -f config/* changes/* state/*; rmdir config changes state; cd /; rmdir "$sandbox"' EXIT
 uci() { /sbin/uci -c "$sandbox/config" -P "$sandbox/changes" -t "$sandbox/changes" "$@"; }
 : > config/network
 : > config/firewall
 echo 'config dnsmasq' > config/dhcp
+echo 'config stubby global' > config/stubby
 """
         + source
         + """
@@ -43,7 +44,9 @@ test "$(uci get 'firewall.@rule[1].ipset')" = vpn_extra4
 test "$(uci get 'firewall.@rule[1].set_mark')" = 0x1
 test "$(uci get 'firewall.@ipset[1].loadfile')" = /etc/getdomains/ipv4.lst
 test "$(uci get 'dhcp.@dnsmasq[0].server')" = '127.0.0.1#5453 /use-application-dns.net/'
-for c in network firewall dhcp; do test -s "$sandbox/changes/$c"; uci commit "$c"; done
+test "$(uci get stubby.global.round_robin_upstreams)" = 0
+test "$(uci get stubby.droute_quad9.tls_auth_name)" = dns10.quad9.net
+for c in network firewall dhcp stubby; do test -s "$sandbox/changes/$c"; uci commit "$c"; done
 plan=PLAN
 configure
 test "$plan" = PLAN

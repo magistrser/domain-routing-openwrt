@@ -1,0 +1,23 @@
+# Included inside table inet fw4. Check even established flows before fw4 accepts them.
+chain awg_guard {
+    type filter hook forward priority filter - 10; policy accept;
+    iifname $lan_devices oifname != "awg0" ip daddr @vpn_domains counter drop
+    iifname $lan_devices oifname != "awg0" ip daddr @vpn_extra4 counter drop
+    iifname $lan_devices oifname != "awg0" meta nfproto ipv4 meta mark 0x1 counter drop
+{% if block_dns_853 | default(false) %}
+{% if dns_exempt_ipv4 | default([]) %}
+    ip saddr { {{ dns_exempt_ipv4 | join(', ') }} } return
+{% endif %}
+    iifname $lan_devices tcp dport 853 counter drop
+    iifname $lan_devices udp dport 853 counter drop
+{% endif %}
+}
+
+chain awg_dns {
+    type nat hook prerouting priority dstnat - 5; policy accept;
+{% if dns_exempt_ipv4 | default([]) %}
+    ip saddr { {{ dns_exempt_ipv4 | join(', ') }} } return
+{% endif %}
+    iifname $lan_devices fib daddr type != local udp dport 53 counter redirect to :53
+    iifname $lan_devices fib daddr type != local tcp dport 53 counter redirect to :53
+}

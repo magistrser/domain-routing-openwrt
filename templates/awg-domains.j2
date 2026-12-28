@@ -44,11 +44,14 @@ start() (
                 sub(/^[ \t]+/, "")
                 sub(/[ \t]+$/, "")
                 if ($0 == "" || $0 ~ /^#/) next
+                if (mode == "subnets" && $0 ~ /^[0-9a-fA-F:]+\/[0-9]+$/ && index($0, ":")) next
                 if (index($0, "/")) {
                     if (!valid_network($0)) exit 1
                     print "ipv4 " $0
+                    count++
                     next
                 }
+                if (mode == "subnets") exit 1
             }
             name = tolower($0)
             sub(/^\./, "")
@@ -61,17 +64,22 @@ start() (
             print "nftset=/" name "/4#inet#fw4#vpn_domains"
             count++
         }
-        END {if (mode == "primary" && !count) exit 1}
+        END {if (mode != "extra" && !count) exit 1}
         ' "$2"
     }
 
     fetch_list() {
         id=$(printf '%s' "$1 $2" | sha256sum | cut -d' ' -f1)
         test -n "$id" || exit 1
+        # A router-originated request does not match the LAN marking rules.
+        if [ "$1" = subnets ]; then set -- "$@" -4 --interface 'if!awg0'; fi
+        mode=$1
+        url=$2
+        shift 2
         if curl -qfsS --proto '=https' --connect-timeout 5 --max-time 20 \
-                --max-filesize 2097152 "$2" > "$work/download" &&
+                --max-filesize 2097152 "$@" "$url" > "$work/download" &&
                 test -s "$work/download" &&
-                normalize "$1" "$work/download" > "$work/$id.lst"; then
+                normalize "$mode" "$work/download" > "$work/$id.lst"; then
             cat "$work/$id.lst" >> "$work/all"
         else
             rm -f "$work/$id.lst"
@@ -86,6 +94,9 @@ start() (
     fetch_list primary https://raw.githubusercontent.com/itdoginfo/allow-domains/main/{{ sources[country] }}-dnsmasq-nfset.lst
 {% for url in additional_domain_lists %}
     fetch_list extra {{ url | quote }}
+{% endfor %}
+{% for url in additional_subnet_lists %}
+    fetch_list subnets {{ url | quote }}
 {% endfor %}
 {% for name in additional_domains %}
     printf '%s\n' {{ name | quote }} > "$work/local"

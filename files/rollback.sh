@@ -5,7 +5,7 @@ work=/tmp/openwrt-awg-apply
 cd "$work" || exit 0
 [ "$1" = "$(cat owner)" ] || exit 0
 mkdir finishing 2>/dev/null || exit 0
-for config in network firewall dhcp; do
+for config in network firewall dhcp stubby; do
     if [ -f "$config" ]; then uci -q revert "$config"; fi
 done
 [ ! -f enabled ] || /etc/init.d/getdomains disable
@@ -22,7 +22,8 @@ while read -r label dest; do
 done < restore
 [ ! -f added_route ] || ip -4 route del default dev awg0 table 99
 [ ! -f network ] || ubus call network reload
-if [ -f firewall ] || [ -f prefixes_changed ]; then /etc/init.d/firewall reload; fi
+if [ -f firewall ] || [ -f policy ] || [ -f prefixes_changed ]; then /etc/init.d/firewall reload; fi
+[ ! -f stubby ] || [ -f start_stubby ] || /etc/init.d/stubby restart
 [ ! -f cron_changed ] || /etc/init.d/cron restart
 if [ -f dhcp ] || [ -f domains_saved ]; then /etc/init.d/dnsmasq restart; fi
 logger -t openwrt-awg "Reverted unconfirmed domain routing changes"

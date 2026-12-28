@@ -5,7 +5,7 @@ import subprocess
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 
-def render():
+def render(subnets=()):
     env = Environment(loader=FileSystemLoader("templates"), undefined=StrictUndefined)
     env.filters["quote"] = shlex.quote
     return env.get_template("openwrt-getdomains.j2").render(
@@ -13,6 +13,7 @@ def render():
         country="russia-inside",
         ansible_distribution_major_version="23",
         additional_domain_lists=["https://example.org/custom.txt"],
+        additional_subnet_lists=subnets,
         additional_domains=[],
         list_subnet=False,
         list_ip=False,
@@ -25,7 +26,6 @@ def test_two_sources_cache_and_removal(tmp_path):
     assert "https://example.org/custom.txt" in script
     assert "nft flush" not in script
     service = tmp_path / "getdomains"
-    service.write_text(script + "\nstart\n")
     primary = tmp_path / "primary"
     primary.write_text(
         "nftset=/.ua/4#inet#fw4#vpn_domains\nnftset=/youtube.com/4#inet#fw4#vpn_domains\n"
@@ -33,7 +33,11 @@ def test_two_sources_cache_and_removal(tmp_path):
     custom = tmp_path / "custom"
     custom.write_text("# hi\nExample.ORG\r\nexample.org\nyoutube.com\n")
     for cmd, body in {
-        "curl": 'case "$*" in *custom.txt*) cat custom;; *) cat primary;; esac',
+        "curl": """case "$*" in
+            *'--interface if!awg0'*nets.txt*) cat nets;;
+            *custom.txt*) cat custom;;
+            *) cat primary;;
+            esac""",
         "flock": "exit 0",
         "sha256sum": "shasum -a 256",
         "nft": 'test ! -f reject || exit 1; if [ "$1" = -f ]; then cp "$2" applied; fi',
@@ -52,12 +56,15 @@ def test_two_sources_cache_and_removal(tmp_path):
         )
 
     # Run the same service with isolated state and a fake DNS daemon.
-    service.write_text(
-        service.read_text()
-        .replace("/tmp/", f"{tmp_path}/")
-        .replace("/etc/getdomains", str(tmp_path / "cache"))
-        .replace("/etc/init.d/dnsmasq", str(tmp_path / "restart"))
-    )
+    def install(script):
+        service.write_text(
+            (script + "\nstart\n")
+            .replace("/tmp/", f"{tmp_path}/")
+            .replace("/etc/getdomains", str(tmp_path / "cache"))
+            .replace("/etc/init.d/dnsmasq", str(tmp_path / "restart"))
+        )
+
+    install(script)
     target = tmp_path / "dnsmasq.d/domains.lst"
     assert update().returncode == 0
     assert target.read_text().splitlines() == [
@@ -111,3 +118,17 @@ def test_two_sources_cache_and_removal(tmp_path):
     assert "youtube.com" in target.read_text()
     assert networks.read_text() == ""
     assert (tmp_path / "applied").read_text() == "flush set inet fw4 vpn_extra4\n"
+
+    install(render(["https://example.org/nets.txt"]))
+    nets = tmp_path / "nets"
+    assert update().returncode != 0  # No cache for this source yet.
+    nets.write_text("91.108.4.0/22\n2001:db8::/32\n")
+    assert update().returncode == 0
+    assert networks.read_text() == "91.108.4.0/22\n"
+    for bad in ["", "2001:db8::/32", "foo.org", "1.1.1.0/24\n0.0.0.0/0"]:
+        nets.write_text(bad + "\n")
+        assert update().returncode == 0
+        assert networks.read_text() == "91.108.4.0/22\n"
+    nets.write_text("149.154.160.0/20\n")
+    assert update().returncode == 0
+    assert networks.read_text() == "149.154.160.0/20\n"

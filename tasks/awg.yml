@@ -3,6 +3,7 @@
   vars:
     urls: "{{ additional_domain_lists | default(['https://raw.githubusercontent.com/magistrser/vpn-router/main/domains.txt']) }}"
     local_domains: "{{ additional_domains | default([]) }}"
+    subnet_urls: "{{ additional_subnet_lists | default(['https://core.telegram.org/resources/cidr.txt']) }}"
   openwrt_awg:
     mode: "{{ awg_mode | default('existing') }}"
     profile: "{{ awg_config_file | default('') }}"
@@ -11,8 +12,12 @@
     tunnel: "{{ tunnel }}"
     resolver: "{{ dns_encrypt }}"
     sources: "{{ urls }}"
+    subnet_sources: "{{ subnet_urls }}"
+    dns_exempt_ipv4: "{{ dns_exempt_ipv4 | default([]) }}"
+    block_dns_853: "{{ block_dns_853 | default(false) }}"
+    policy: "{{ lookup('ansible.builtin.template', 'awg-policy.nft.j2') }}"
     domains: "{{ local_domains }}"
-    service: "{{ lookup('ansible.builtin.template', 'openwrt-getdomains.j2', template_vars={'country': country | default('russia-inside'), 'additional_domain_lists': urls, 'additional_domains': local_domains}) }}"
+    service: "{{ lookup('ansible.builtin.template', 'openwrt-getdomains.j2', template_vars={'country': country | default('russia-inside'), 'additional_domain_lists': urls, 'additional_subnet_lists': subnet_urls, 'additional_domains': local_domains}) }}"
     hotplug: "{{ lookup('ansible.builtin.template', 'openwrt-30-vpnroute.j2') }}"
   register: awg_result
 
