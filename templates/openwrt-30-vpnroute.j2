@@ -1,6 +1,10 @@
 #!/bin/sh
 
-{% if tunnel == "wg" %}
+{% if tunnel == "awg" %}
+if [ "$INTERFACE" = awg0 ] && [ "$ACTION" = ifup ]; then
+    ip -4 route replace table vpn default dev awg0
+fi
+{% elif tunnel == "wg" %}
 ip route add table vpn default dev wg0
 {% elif (tunnel == "openvpn") or (tunnel == "singbox") or (tunnel == "tun2socks") %}
 sleep 10

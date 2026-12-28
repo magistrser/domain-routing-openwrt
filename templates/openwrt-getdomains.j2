@@ -2,6 +2,9 @@
 
 START=99
 
+{% if tunnel | default('wg') == 'awg' %}
+{% include 'awg-domains.j2' %}
+{% else %}
 start () {
     {% if ansible_distribution_major_version >= "22" and country == "russia-inside" %}
     DOMAINS=https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/inside-dnsmasq-nfset.lst
@@ -68,3 +71,4 @@ start () {
     /etc/init.d/firewall restart
     {% endif %}  
 }
+{% endif %}

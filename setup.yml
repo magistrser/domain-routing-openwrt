@@ -1,0 +1,12 @@
+---
+- name: Configure selective IPv4 routing on OpenWrt
+  hosts: all
+  gather_facts: false
+  serial: 1
+  vars:
+    tunnel: awg
+    dns_encrypt: stubby
+  tasks:
+    # Use the role's AWG entry point directly. No Python or Galaxy shim on OpenWrt.
+    - name: Configure AmneziaWG and domain routing
+      ansible.builtin.import_tasks: tasks/awg.yml

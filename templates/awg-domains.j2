@@ -1,0 +1,88 @@
+# Run in a subshell so the lock, traps and environment stay local to this job.
+start() (
+    set -eu
+    export LC_ALL=C
+    umask 077
+    exec 9>/tmp/getdomains.lock
+    flock -n 9 || { echo "getdomains already running" >&2; exit 1; }
+    cache=/etc/getdomains
+    out=/tmp/dnsmasq.d/domains.lst
+    mkdir -p "$cache" /tmp/dnsmasq.d
+    work=$(mktemp -d /tmp/getdomains.XXXXXX)
+    trap 'rm -f "$work"/*; rmdir "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    # Accept only domain names. Never load arbitrary remote dnsmasq directives.
+    normalize() {
+        awk -v mode="$1" '
+        {
+            sub(/\r$/, "")
+            if (mode == "primary") {
+                if (!sub(/^nftset=\//, "") || !sub(/\/4#inet#fw4#vpn_domains$/, "")) exit 1
+            } else {
+                sub(/^[ \t]+/, "")
+                sub(/[ \t]+$/, "")
+                if ($0 == "" || $0 ~ /^#/) next
+            }
+            name = tolower($0)
+            sub(/^\./, "")
+            if (length($0) > 253 || $0 ~ /^[0-9.]+$/) exit 1
+            n = split($0, parts, /\./)
+            if (n < 2 && !(mode == "primary" && name ~ /^\.[a-z]+$/)) exit 1
+            for (i = 1; i <= n; i++)
+                if (length(parts[i]) > 63 || parts[i] !~ /^[A-Za-z0-9-]+$/ ||
+                    parts[i] ~ /^-|-$/) exit 1
+            print "nftset=/" name "/4#inet#fw4#vpn_domains"
+            count++
+        }
+        END {if (mode == "primary" && !count) exit 1}
+        ' "$2"
+    }
+
+    fetch_list() {
+        id=$(printf '%s' "$1 $2" | sha256sum | cut -d' ' -f1)
+        test -n "$id" || exit 1
+        if curl -qfsS --proto '=https' --connect-timeout 5 --max-time 20 \
+                --max-filesize 2097152 "$2" > "$work/download" &&
+                test -s "$work/download" &&
+                normalize "$1" "$work/download" > "$work/$id.lst"; then
+            cat "$work/$id.lst" >> "$work/all"
+        else
+            rm -f "$work/$id.lst"
+            echo "getdomains: source $id failed, using last valid copy" >&2
+            logger -t getdomains "source $id failed" || :
+            test -f "$cache/$id.lst" || exit 1
+            cat "$cache/$id.lst" >> "$work/all"
+        fi
+    }
+
+{% set sources = {'russia-inside': 'Russia/inside', 'russia-outside': 'Russia/outside', 'ukraine': 'Ukraine/inside'} %}
+    fetch_list primary https://raw.githubusercontent.com/itdoginfo/allow-domains/main/{{ sources[country] }}-dnsmasq-nfset.lst
+{% for url in additional_domain_lists %}
+    fetch_list extra {{ url | quote }}
+{% endfor %}
+{% for name in additional_domains %}
+    printf '%s\n' {{ name | quote }} > "$work/local"
+    normalize extra "$work/local" >> "$work/all"
+{% endfor %}
+    sort -u "$work/all" > "$work/next"
+    dnsmasq --test --conf-file="$work/next" || exit 1
+    if ! cmp -s "$work/next" "$out"; then
+        if test -f "$out"; then cp -p "$out" "$work/previous"; fi
+        mv "$work/next" "$out"
+        if ! /etc/init.d/dnsmasq restart; then
+            if test -f "$work/previous"; then mv "$work/previous" "$out"; else rm -f "$out"; fi
+            /etc/init.d/dnsmasq restart || :
+            exit 1
+        fi
+        echo "getdomains: updated"
+    fi
+    for part in "$work"/*.lst; do
+        test -f "$part" || continue
+        dest="$cache/${part##*/}"
+        if ! cmp -s "$part" "$dest"; then
+            cp "$part" "$dest.new"
+            mv "$dest.new" "$dest"
+        fi
+    done
+)
