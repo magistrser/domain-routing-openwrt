@@ -1,6 +1,68 @@
 import subprocess
 from pathlib import Path
 
+import pytest
+
+
+@pytest.mark.parametrize("failure", ["firewall", "commit", "none"])
+def test_retire_route_after_checks_with_rollback(tmp_path, failure):
+    work = tmp_path / "pending"
+    work.mkdir()
+    (work / "owner").write_text("current")
+    for marker in ("restore", "retire_guard", "changed", "stubby", "start_stubby"):
+        (work / marker).touch()
+    events = tmp_path / "events"
+    stubs = f"""
+events={events}
+failure={failure}
+ip() {{
+    case "$*" in
+        '-4 route show default') echo 'default dev wan';;
+        '-4 rule show') echo '100: from all fwmark 0x1 lookup vpn';;
+        '-4 route show table vpn') echo 'default dev awg0 scope link';;
+        *) echo "$*" >> "$events";;
+    esac
+}}
+nft() {{ echo 'ipv4_addr tcp dport 53 udp dport 53 redirect to :53'; }}
+nslookup() {{ echo 'Address: 192.0.2.1'; }}
+monitor() {{ echo check >> "$events"; test "$failure" != firewall; }}
+uci() {{ test "$failure" != commit; }}
+sleep() {{ :; }}
+logger() {{ :; }}
+"""
+
+    def script(name):
+        body = Path(f"files/{name}.sh").read_text()
+        for path in (
+            "/etc/init.d/cron",
+            "/etc/init.d/dnsmasq",
+            "/etc/init.d/stubby",
+            '"/etc/init.d/$daemon"',
+        ):
+            body = body.replace(path, "true")
+        return stubs + body.replace("/tmp/openwrt-awg-apply", str(work)).replace(
+            "/usr/sbin/awg-watchdog", "monitor"
+        )
+
+    (work / "rollback").write_text(script("rollback"))
+    result = subprocess.run(
+        ["sh", "-s"],
+        input="set -eu\ntransaction=current\n" + script("confirm"),
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert (result.returncode == 0) == (failure == "none")
+    calls = events.read_text().splitlines()
+    assert calls[0] == "check"
+    routes = [line for line in calls if line != "check"]
+    removed = "-4 route del prohibit default table 99 metric 100"
+    restored = "-4 route add prohibit default table 99 metric 100"
+    assert (
+        routes
+        == {"firewall": [], "commit": [removed, restored], "none": [removed]}[failure]
+    )
+
 
 def test_disconnected_session_restores_its_own_files(tmp_path):
     pending = tmp_path / "pending"

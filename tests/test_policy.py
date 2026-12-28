@@ -2,7 +2,6 @@
 
 import os
 import subprocess
-from pathlib import Path
 
 import pytest
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
@@ -48,25 +47,26 @@ def render_policy(block=False):
 
 
 @pytest.mark.skipif("AWG_TEST_IMAGE" not in os.environ, reason="requires Docker")
-def test_guard_survives_tunnel_loss_without_firewall():
+def test_hotplug_only_adds_the_tunnel_route():
+    hook = (
+        Environment(loader=FileSystemLoader("templates"))
+        .get_template("openwrt-30-vpnroute.j2")
+        .render(tunnel="awg")
+    )
     script = """
-cat >/tmp/monitor <<'END'
-MONITOR
-END
-ip link add wan type dummy
-ip link set wan up
-ip route add default dev wan
-ip rule add priority 100 fwmark 1 table 99
-sh /tmp/monitor --ensure-guard
+echo '99 vpn' >> /etc/iproute2/rt_tables
 ip link add awg0 type dummy
 ip link set awg0 up
-ip route replace table 99 default dev awg0
-sh /tmp/monitor --ensure-guard
-ip -4 route get 192.0.2.1 mark 1 | grep -q 'dev awg0'
+ACTION=ifup
+INTERFACE=wan
+HOOK
+test -z "$(ip route show table 99 2>/dev/null)"
+INTERFACE=awg0
+HOOK
+HOOK
+ip -4 route show table 99 | grep -q '^default dev awg0'
 ip link del awg0
-if ip -4 route get 192.0.2.1 mark 1; then exit 1; fi
-ip -4 route show table 99 | grep -q '^prohibit default metric 100'
-ip -4 route get 192.0.2.1 | grep -q 'dev wan'
+test -z "$(ip route show table 99 2>/dev/null)"
 """
     subprocess.run(
         [
@@ -83,7 +83,7 @@ ip -4 route get 192.0.2.1 | grep -q 'dev wan'
             os.environ["AWG_TEST_IMAGE"],
             "-eu",
         ],
-        input=script.replace("MONITOR", Path("files/awg-watchdog.sh").read_text()),
+        input=script.replace("HOOK", hook),
         text=True,
         check=True,
         timeout=30,
@@ -155,11 +155,16 @@ def check(expected):
 for dst in (1, 2, 3):
     send(2, dst, 443)
 check([0, 1, 2, 0, 0])
+subprocess.run("ip route del table 99 default dev awg0".split(), check=True)
+for dst in (1, 2, 3):
+    send(2, dst, 443)
+check([0, 2, 2, 0, 0])
+subprocess.run("ip route add table 99 default dev awg0".split(), check=True)
 subprocess.run("ip link del awg0".split(), check=True)
 for dst in (1, 2, 3):
     send(2, dst, 443)
 send(3, 1, 443)
-check([0, 2, 2, 0, 0])
+check([0, 3, 2, 0, 0])
 # Even if marking disappears, the sets still block selected addresses.
 subprocess.run("nft flush chain inet fw4 mangle_prerouting".split(), check=True)
 send(2, 2, 443)
@@ -171,7 +176,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as resolver:
 send(3, 4, 53)
 send(2, 4, 853)
 send(3, 4, 853)
-check([0, 2, 2, 1, ENCRYPTED])
+check([0, 3, 2, 1, ENCRYPTED])
 PY
 """
     subprocess.run(

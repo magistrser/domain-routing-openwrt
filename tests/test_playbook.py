@@ -13,6 +13,37 @@ def test_ansible_tasks():
     )
 
 
+def test_cron_upgrade_keeps_other_jobs_and_is_idempotent(tmp_path):
+    source = Path("files/openwrt.sh").read_text()
+    helpers = source[source.index("save_file()") : source.index("\nstep files")]
+    cron = source[
+        source.index("cron=/etc/crontabs/root") : source.index("if [ ! -L /etc/rc.d/")
+    ]
+    cron = cron.replace("/etc/crontabs/root", "jobs")
+    script = "set -eu\ncheck=0\nwork=.\nschedule='0 */8 * * *'\n" + helpers + cron
+    script = "note_change() { echo changed; }\n" + script
+    unrelated = "# keep\n1 * * * * echo /etc/init.d/getdomains start\n"
+    jobs = tmp_path / "jobs"
+    jobs.write_text(unrelated + "1 * * * * /etc/init.d/getdomains start\n" * 2)
+    for expected in ("changed\n", ""):
+        result = subprocess.run(
+            ["sh"],
+            input=script,
+            cwd=tmp_path,
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        assert result.stdout == expected
+        assert jobs.read_text() == (
+            unrelated
+            + "0 */8 * * * /etc/init.d/getdomains start\n"
+            + "7,27,47 * * * * /etc/init.d/getdomains warm\n"
+            + "3-58/5 * * * * /etc/init.d/getdomains repair\n"
+            + "* * * * * /usr/sbin/awg-watchdog\n"
+        )
+
+
 def test_legacy_templates_keep_wireguard_and_openvpn():
     from jinja2 import Environment, FileSystemLoader, StrictUndefined
 

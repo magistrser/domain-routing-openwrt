@@ -116,9 +116,15 @@ preflight() {
     test -f /etc/iproute2/rt_tables || fail "missing rt_tables"
     awk '!/^#/ && ($1 == 99 || $2 == "vpn") && ($1 != 99 || $2 != "vpn") {exit 1}' /etc/iproute2/rt_tables || fail "table collision"
     ip -4 rule show | awk '/^100:|fwmark 0x1 / && !/^100:.*fwmark 0x1 lookup (vpn|99)$/ {exit 1}' || fail "rule collision"
-    ip -4 route show table 99 2>/dev/null | awk '
-        NF && !/^default dev awg0 / && !/^prohibit default metric 100[[:space:]]*$/ {exit 1}
-    ' || fail "route collision"
+    # Only migrate the previous installer's fallback. Leave foreign routes alone.
+    legacy_route=$(ip -4 route show table 99 2>/dev/null | sed '/^default dev awg0 /d; s/[[:space:]]*$//')
+    if [ -n "$legacy_route" ]; then
+        [ "$legacy_route" = "prohibit default metric 100" ] || fail "route collision"
+        grep -qs 'ip -4 route add prohibit default table 99 metric 100' /usr/sbin/awg-watchdog ||
+            fail "unknown fallback route"
+        grep -qs '/usr/sbin/awg-watchdog --ensure-guard' /etc/hotplug.d/iface/30-vpnroute ||
+            fail "unknown route hook"
+    fi
     printf '%s' "$service" | sh -n
     printf '%s' "$hotplug" | sh -n
     printf '%s' "$monitor" | sh -n
@@ -239,30 +245,23 @@ install_text updater /etc/init.d/getdomains "$service" 0755
 install_text policy /etc/nftables.d/30-awg-policy.nft "$policy" 0644
 install_text monitor /usr/sbin/awg-watchdog "$monitor" 0755
 install_text hook /etc/hotplug.d/iface/30-vpnroute "$hotplug" 0644
-if ! ip -4 route show table 99 2>/dev/null | grep -Eq '^prohibit default metric 100[[:space:]]*$'; then
-    note_change added_guard
-    if [ "$check" = 0 ]; then
-        step installing-route-guard
-        /usr/sbin/awg-watchdog --ensure-guard
-    fi
-fi
+[ -z "$legacy_route" ] || note_change retire_guard
 cron=/etc/crontabs/root
-expected="$schedule /etc/init.d/getdomains start
-7,27,47 * * * * /etc/init.d/getdomains warm
-* * * * * /usr/sbin/awg-watchdog"
-jobs=$(grep -E '^[^#].*[[:space:]](/etc/init.d/getdomains (start|warm)|/usr/sbin/awg-watchdog)$' "$cron" 2>/dev/null || :)
-if [ "$jobs" != "$expected" ]; then
-    note_change cron_changed
-    if [ "$check" = 0 ]; then
-        save_file cron "$cron"
-        if [ -f "$cron" ]; then
-            sed -i '/^[^#].*[[:space:]]\/etc\/init.d\/getdomains start$/d' "$cron"
-            sed -i '/^[^#].*[[:space:]]\/etc\/init.d\/getdomains warm$/d' "$cron"
-            sed -i '/^[^#].*[[:space:]]\/usr\/sbin\/awg-watchdog$/d' "$cron"
-        fi
-        printf '%s\n' "$expected" >> "$cron"
-    fi
+other_jobs=""
+if [ -f "$cron" ]; then
+    other_jobs=$(awk '
+        $1 !~ /^#/ && NF == 6 && $6 == "/usr/sbin/awg-watchdog" { next }
+        $1 !~ /^#/ && NF == 7 && $6 == "/etc/init.d/getdomains" && $7 ~ /^(start|warm|repair)$/ { next }
+        { print }
+    ' "$cron")
 fi
+# Stagger the five-minute repair job away from downloads and warm-up.
+jobs="${other_jobs:+$other_jobs
+}$schedule /etc/init.d/getdomains start
+7,27,47 * * * * /etc/init.d/getdomains warm
+3-58/5 * * * * /etc/init.d/getdomains repair
+* * * * * /usr/sbin/awg-watchdog"
+install_text cron_changed "$cron" "$jobs" 0600
 if [ ! -L /etc/rc.d/S99getdomains ]; then
     note_change enabled
     if [ "$check" = 0 ]; then /etc/init.d/getdomains enable; fi

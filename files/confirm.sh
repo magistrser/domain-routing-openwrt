@@ -7,9 +7,7 @@ abort() {
     sh rollback "$transaction" >/dev/null 2>&1 || :
 }
 trap abort EXIT
-echo 'STEP checking routes'
-ip -4 rule show | grep -Eq '^100:.*fwmark 0x1 lookup vpn'
-ip -4 route show table vpn | grep -q '^default dev awg0'
+echo 'STEP checking WAN and firewall'
 ip -4 route show default | grep -qv 'dev awg0'
 nft -t list set inet fw4 vpn_domains | grep -q 'ipv4_addr'
 nft -t list set inet fw4 vpn_extra4 | grep -q 'ipv4_addr'
@@ -28,9 +26,14 @@ until /usr/sbin/awg-watchdog --check; do
     attempt=$((attempt+1))
     sleep 2
 done
-echo 'STEP committing managed UCI sections'
 mkdir finishing
 committing=1
+if [ -f retire_guard ]; then
+    echo 'STEP retiring legacy route'
+    touch restore_guard
+    ip -4 route del prohibit default table 99 metric 100
+fi
+echo 'STEP committing managed UCI sections'
 for config in network firewall dhcp stubby; do
     if [ -f "$config" ]; then uci commit "$config"; fi
 done

@@ -17,25 +17,22 @@ def test_recovery_is_scoped_and_rate_limited(tmp_path):
         "logger": 'echo "$*" >> events',
         "flock": "exit 0",
         "ubus": 'echo "$*" >> actions',
-        "getdomains": """case "$1" in
-        check) test ! -f lost;;
-        repair) if test -f lost; then mv lost repaired; fi;;
-        *) exit 2;;
-        esac""",
+        "getdomains": 'echo "$1" >> prefix_checks; test "$1" = check && test ! -f lost',
         "ping": 'test -f connected && echo "$*" | grep -q -- "-I awg0"',
         "curl": "exit 1",
         "ip": """case "$*" in
         "-4 route show default") test -f offline || echo 'default dev wan';;
         "-4 rule show") echo '100: from all fwmark 0x1 lookup vpn';;
-        "-4 route show table 99") echo 'prohibit default metric 100 ';;
         "-4 route show table vpn") echo 'default dev awg0 scope link';;
         *) exit 1;;
         esac""",
         "nft": """case "$*" in
         *mangle_prerouting) echo '@vpn_domains meta mark set 0x00000001'
             echo '@vpn_extra4 meta mark set 0x00000001';;
-        *awg_guard) test -f broken || echo '@vpn_domains counter drop
-            @vpn_extra4 counter drop';;
+        *awg_guard) test -f detached || echo 'type filter hook forward priority filter - 10; policy accept;'
+            test -f broken || echo 'oifname != "awg0" ip daddr @vpn_domains counter drop
+            oifname != "awg0" ip daddr @vpn_extra4 counter drop
+            oifname != "awg0" meta nfproto ipv4 meta mark 0x00000001 counter drop';;
         esac""",
         # A handshake may finish across a second boundary while awg is running.
         "date": "if test -f sampled; then echo 5001; else echo 5000; fi",
@@ -67,11 +64,12 @@ def test_recovery_is_scoped_and_rate_limited(tmp_path):
     assert run(5140, "--check") != 0
     assert (tmp_path / "lost").exists()
     assert run(5150) == 0
-    assert (tmp_path / "repaired").exists()
-    for fault in ("broken", "stale", "offline", "openwrt-awg-apply"):
+    assert (tmp_path / "prefix_checks").read_text().splitlines() == ["check", "check"]
+    (tmp_path / "lost").unlink()
+    for fault in ("broken", "detached", "stale", "offline", "openwrt-awg-apply"):
         flag = tmp_path / fault
         flag.touch()
-        if fault in ("broken", "stale"):
+        if fault in ("broken", "detached", "stale"):
             assert run(5180, "--check") != 0
         if fault == "offline":
             connected.unlink()

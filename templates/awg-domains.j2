@@ -14,7 +14,12 @@ init_job() {
     cache=/etc/getdomains
     out=/tmp/dnsmasq.d/domains.lst
     work=$(mktemp -d /tmp/getdomains.XXXXXX)
-    trap 'rm -f "$work"/*; rmdir "$work"' EXIT
+    job=$1
+    trap '
+        if [ "$?" -ne 0 ]; then logger -t getdomains "$job failed" || :; fi
+        rm -f "$work"/*
+        rmdir "$work"
+    ' EXIT
     trap 'exit 1' HUP INT TERM
 }
 
