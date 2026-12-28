@@ -12,6 +12,8 @@ ip -4 rule show | grep -Eq '^100:.*fwmark 0x1 lookup vpn'
 ip -4 route show table vpn | grep -q '^default dev awg0'
 ip -4 route show default | grep -qv 'dev awg0'
 nft -t list set inet fw4 vpn_domains | grep -q 'ipv4_addr'
+nft -t list set inet fw4 vpn_extra4 | grep -q 'ipv4_addr'
+nft list chain inet fw4 mangle_prerouting | grep -Eq '@vpn_extra4.*mark set (0x0*1|1) '
 nft list chain inet fw4 mangle_prerouting | grep -Eq '@vpn_domains.*mark set (0x0*1|1) '
 echo 'STEP checking DNS'
 /etc/init.d/dnsmasq running

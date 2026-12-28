@@ -39,6 +39,9 @@ test "$(uci get network.awg0.awg_h4)" = 103
 test "$(uci get network.awg0.addresses)" = 10.77.0.2/32
 test "$(uci get 'network.@amneziawg_awg0[0].endpoint_port')" = 51234
 test "$(uci get 'firewall.@rule[0].set_mark')" = 0x1
+test "$(uci get 'firewall.@rule[1].ipset')" = vpn_extra4
+test "$(uci get 'firewall.@rule[1].set_mark')" = 0x1
+test "$(uci get 'firewall.@ipset[1].loadfile')" = /etc/getdomains/ipv4.lst
 test "$(uci get 'dhcp.@dnsmasq[0].server')" = '127.0.0.1#5453 /use-application-dns.net/'
 for c in network firewall dhcp; do test -s "$sandbox/changes/$c"; uci commit "$c"; done
 plan=PLAN

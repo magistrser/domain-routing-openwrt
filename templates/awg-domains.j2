@@ -12,9 +12,30 @@ start() (
     trap 'rm -f "$work"/*; rmdir "$work"' EXIT
     trap 'exit 1' HUP INT TERM
 
-    # Accept only domain names. Never load arbitrary remote dnsmasq directives.
+    # Keep one validated cache per URL. Prefixes are never sent to dnsmasq.
     normalize() {
         awk -v mode="$1" '
+        function valid_network(line, part, octet, i, address, size) {
+            if (split(line, part, "/") != 2 || part[2] !~ /^[1-9][0-9]?$/ ||
+                part[2]+0 < 8 || part[2]+0 > 32 || split(part[1], octet, /\./) != 4) return 0
+            for (i = 1; i <= 4; i++) {
+                if (octet[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || octet[i]+0 > 255) return 0
+                address = address * 256 + octet[i]
+            }
+            size = 2 ^ (32 - part[2])
+            if (address % size != 0 || octet[1] == 0 || octet[1] == 10 ||
+                octet[1] == 127 || octet[1]+0 >= 224) return 0
+            # Reject ranges overlapping private, link-local or carrier NAT networks.
+            if (octet[1] == 192 && covers(octet[2], part[2], 168, 168)) return 0
+            if (octet[1] == 172 && covers(octet[2], part[2], 16, 31)) return 0
+            if (octet[1] == 169 && covers(octet[2], part[2], 254, 254)) return 0
+            if (octet[1] == 100 && covers(octet[2], part[2], 64, 127)) return 0
+            return 1
+        }
+        function covers(second, prefix, first, last, width) {
+            width = prefix+0 >= 16 ? 1 : 2 ^ (16 - prefix)
+            return second+0 <= last && second+width > first
+        }
         {
             sub(/\r$/, "")
             if (mode == "primary") {
@@ -23,6 +44,11 @@ start() (
                 sub(/^[ \t]+/, "")
                 sub(/[ \t]+$/, "")
                 if ($0 == "" || $0 ~ /^#/) next
+                if (index($0, "/")) {
+                    if (!valid_network($0)) exit 1
+                    print "ipv4 " $0
+                    next
+                }
             }
             name = tolower($0)
             sub(/^\./, "")
@@ -65,8 +91,17 @@ start() (
     printf '%s\n' {{ name | quote }} > "$work/local"
     normalize extra "$work/local" >> "$work/all"
 {% endfor %}
-    sort -u "$work/all" > "$work/next"
+    sort -u "$work/all" > "$work/unique"
+    awk '/^nftset=/' "$work/unique" > "$work/next"
+    awk '/^ipv4 / { print $2 }' "$work/unique" > "$work/ipv4"
+    test -s "$work/next" || exit 1
     dnsmasq --test --conf-file="$work/next" || exit 1
+    if ! cmp -s "$work/ipv4" "$cache/ipv4.lst"; then
+        # Both commands belong to one atomic transaction on the dedicated set.
+        echo "flush set inet fw4 vpn_extra4" > "$work/update.nft"
+        awk '{ print "add element inet fw4 vpn_extra4 { " $0 " }" }' "$work/ipv4" >> "$work/update.nft"
+        nft -c -f "$work/update.nft" || exit 1
+    fi
     if ! cmp -s "$work/next" "$out"; then
         if test -f "$out"; then cp -p "$out" "$work/previous"; fi
         mv "$work/next" "$out"
@@ -76,6 +111,12 @@ start() (
             exit 1
         fi
         echo "getdomains: updated"
+    fi
+    if test -f "$work/update.nft"; then
+        cp "$work/ipv4" "$cache/ipv4.lst.new"
+        nft -f "$work/update.nft" || exit 1
+        mv "$cache/ipv4.lst.new" "$cache/ipv4.lst"
+        echo "getdomains: updated IPv4 prefixes"
     fi
     for part in "$work"/*.lst; do
         test -f "$part" || continue

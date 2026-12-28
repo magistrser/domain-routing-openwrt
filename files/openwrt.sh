@@ -116,6 +116,17 @@ preflight() {
     printf '%s' "$hotplug" | sh -n
 }
 
+mark_set() {
+    section firewall rule "$1"
+    put "$target.src" lan
+    put "$target.dest" '*'
+    put "$target.proto" all
+    put "$target.ipset" "$2"
+    put "$target.set_mark" 0x1
+    put "$target.target" MARK
+    put "$target.family" ipv4
+}
+
 configure() {
     step profile
     apply_profile
@@ -138,14 +149,12 @@ configure() {
     put "$target.family" ipv4
     section firewall ipset vpn_domains
     put "$target.match" dst_net
-    section firewall rule mark_domains
-    put "$target.src" lan
-    put "$target.dest" '*'
-    put "$target.proto" all
-    put "$target.ipset" vpn_domains
-    put "$target.set_mark" 0x1
-    put "$target.target" MARK
+    mark_set mark_domains vpn_domains
+    section firewall ipset vpn_extra4
+    put "$target.match" dst_net
     put "$target.family" ipv4
+    put "$target.loadfile" /etc/getdomains/ipv4.lst
+    mark_set mark_extra4 vpn_extra4
 
     step DNS
     dns='dhcp.@dnsmasq[0]'
@@ -234,6 +243,11 @@ if [ "$check" = 1 ]; then
 fi
 
 step activating
+mkdir -p /etc/getdomains
+save_file prefixes /etc/getdomains/ipv4.lst
+if [ ! -f /etc/getdomains/ipv4.lst ]; then
+    touch /etc/getdomains/ipv4.lst
+fi
 if [ -f "$work/network" ]; then
     ubus call network reload
     n=0
@@ -270,5 +284,6 @@ touch "$work/domains_saved"
 if [ -f "$work/dhcp" ]; then /etc/init.d/dnsmasq restart; fi
 /etc/init.d/getdomains start
 if ! cmp -s "$work/domains.old" /tmp/dnsmasq.d/domains.lst; then note_change domains_changed; fi
+if ! cmp -s "$work/prefixes.old" /etc/getdomains/ipv4.lst; then note_change prefixes_changed; fi
 trap - EXIT
 echo PENDING

@@ -22,7 +22,7 @@ while read -r label dest; do
 done < restore
 [ ! -f added_route ] || ip -4 route del default dev awg0 table 99
 [ ! -f network ] || ubus call network reload
-[ ! -f firewall ] || /etc/init.d/firewall reload
+if [ -f firewall ] || [ -f prefixes_changed ]; then /etc/init.d/firewall reload; fi
 [ ! -f cron_changed ] || /etc/init.d/cron restart
 if [ -f dhcp ] || [ -f domains_saved ]; then /etc/init.d/dnsmasq restart; fi
 logger -t openwrt-awg "Reverted unconfirmed domain routing changes"

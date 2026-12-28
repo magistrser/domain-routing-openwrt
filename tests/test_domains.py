@@ -36,6 +36,7 @@ def test_two_sources_cache_and_removal(tmp_path):
         "curl": 'case "$*" in *custom.txt*) cat custom;; *) cat primary;; esac',
         "flock": "exit 0",
         "sha256sum": "shasum -a 256",
+        "nft": 'test ! -f reject || exit 1; if [ "$1" = -f ]; then cp "$2" applied; fi',
         "logger": "exit 0",
         "dnsmasq": "test ! -e invalid",
         "restart": "echo restart >> restarts",
@@ -67,6 +68,34 @@ def test_two_sources_cache_and_removal(tmp_path):
     baseline = target.read_bytes()
     assert update().returncode == 0
     assert (tmp_path / "restarts").read_text().splitlines() == ["restart"]
+    # Adding a direct route should not rewrite or restart DNS.
+    custom.write_text("example.org\n149.154.160.0/20\n149.154.160.0/20\n")
+    assert update().returncode == 0
+    networks = tmp_path / "cache/ipv4.lst"
+    assert networks.read_text() == "149.154.160.0/20\n"
+    assert (tmp_path / "applied").read_text().splitlines() == [
+        "flush set inet fw4 vpn_extra4",
+        "add element inet fw4 vpn_extra4 { 149.154.160.0/20 }",
+    ]
+    assert target.read_bytes() == baseline
+    assert (tmp_path / "restarts").read_text().splitlines() == ["restart"]
+    for bad in [
+        "0.0.0.0/0",
+        "127.0.0.0/8",
+        "192.168.0.0/16",
+        "1.2.3.4/24",
+        "1.2.300.0/24",
+        "8.8.8.8/32; flush ruleset",
+    ]:
+        custom.write_text(bad + "\n")
+        assert update().returncode == 0
+        assert networks.read_text() == "149.154.160.0/20\n"
+    custom.write_text("91.108.4.0/22\n")
+    (tmp_path / "reject").touch()
+    assert update().returncode != 0
+    assert networks.read_text() == "149.154.160.0/20\n"
+    assert target.read_bytes() == baseline
+    (tmp_path / "reject").unlink()
     custom.write_text("server=evil\n")
     primary.unlink()
     target.unlink()
@@ -80,3 +109,5 @@ def test_two_sources_cache_and_removal(tmp_path):
     assert update().returncode == 0
     assert "example.org" not in target.read_text()
     assert "youtube.com" in target.read_text()
+    assert networks.read_text() == ""
+    assert (tmp_path / "applied").read_text() == "flush set inet fw4 vpn_extra4\n"
